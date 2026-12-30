@@ -1,3 +1,5 @@
+import inspect
+
 from fastapi import HTTPException
 import pytest
 
@@ -19,6 +21,8 @@ def route(app, path):
 
 def call(endpoint, *args, **kwargs):
     coroutine = endpoint(*args, **kwargs)
+    if not inspect.iscoroutine(coroutine):
+        return coroutine
     try:
         coroutine.send(None)
     except StopIteration as result:
@@ -29,7 +33,7 @@ def call(endpoint, *args, **kwargs):
 def test_health_and_cve_endpoints_use_mocked_catalog():
     app = api.create_app(Settings(), fetcher=lambda _: RECORDS)
     assert call(route(app, "/health")).retrieval_strategy == "bm25"
-    listing = call(route(app, "/api/v1/cves"), q="CVE-2021-44228", vendor=None, limit=25, offset=0)
+    listing = call(route(app, "/api/v1/cves"), q="CVE-2021-44228", vendor=None, ransomware=False, limit=25, offset=0)
     assert listing.items[0].cveID == "CVE-2021-44228"
     assert call(route(app, "/api/v1/cves/{cve_id}"), "CVE-2021-44228")["cveID"] == "CVE-2021-44228"
     with pytest.raises(HTTPException) as not_found:
@@ -50,7 +54,7 @@ def test_vendor_filter_uses_exact_cisa_vendor_metadata():
     }]
     app = api.create_app(Settings(), fetcher=lambda _: records)
     listing = call(route(app, "/api/v1/cves"), q="remote code execution",
-                   vendor="microsoft", limit=25, offset=0)
+                   vendor="microsoft", ransomware=False, limit=25, offset=0)
     assert listing.total == 1
     assert [item.vendorProject for item in listing.items] == ["Microsoft"]
 

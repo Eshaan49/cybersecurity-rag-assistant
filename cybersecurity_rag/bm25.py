@@ -10,6 +10,16 @@ from .retrieval import CVE_RE, RetrievalInputError, STOP
 
 FIELDS = ("vendorProject", "product", "vulnerabilityName", "shortDescription")
 TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+# "log4j2" should also be findable as "log4j": letters, digits, letters, then a version digit.
+VERSIONED_NAME_RE = re.compile(r"([a-z]+\d+[a-z]+)\d+")
+# Two-letter names such as F5 and HP are real vendors, so short tokens are kept
+# and common filler is listed explicitly instead of being dropped by length.
+FILLER = STOP | {
+    "an", "and", "any", "all", "are", "as", "at", "be", "by", "can", "do", "for", "give",
+    "has", "if", "in", "is", "it", "its", "list", "me", "my", "of", "on", "or", "show",
+    "so", "tell", "the", "to", "used", "using", "was", "we", "were",
+    "cve", "cves", "vulnerability", "vulnerabilities",
+}
 
 
 def _canonical_cve(record):
@@ -18,7 +28,15 @@ def _canonical_cve(record):
 
 def _tokenize(text):
     normalized = unicodedata.normalize("NFKC", text).casefold()
-    return [token for token in TOKEN_RE.findall(normalized) if token not in STOP and len(token) > 2]
+    tokens = []
+    for token in TOKEN_RE.findall(normalized):
+        if token in FILLER or len(token) < 2:
+            continue
+        tokens.append(token)
+        versioned = VERSIONED_NAME_RE.fullmatch(token)
+        if versioned:
+            tokens.append(versioned.group(1))
+    return tokens
 
 
 def _query_tokens(question):
@@ -72,6 +90,10 @@ class BM25Retriever:
         return len(self.records) == len(vulnerabilities) and all(
             left is right for left, right in zip(self.records, vulnerabilities)
         )
+
+    def has_terms(self, question):
+        """Return whether the question contains anything BM25 could rank on."""
+        return bool(_query_tokens(question))
 
     def search(self, question, top_n=3):
         """Return exact CVE matches first, then deterministically ranked BM25 hits."""
