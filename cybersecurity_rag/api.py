@@ -7,12 +7,15 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from .bm25 import BM25Retriever
+from .catalog import CatalogStore
+from .citations import unsupported_cves
 from .cisa import CISADataError, fetch_vulnerabilities
 from .config import Settings
 from .gemini import GeminiAPIError, generate_answer
 from .hybrid import HybridRetriever
-from .retrieval import RetrievalInputError, search as baseline_search
+from .limits import GenerationLimiter
+from .ransomware import asks_about_ransomware, is_ransomware_linked, newest_first, topic_only
+from .retrieval import CVE_RE, RetrievalInputError, search as baseline_search
 from .semantic import SemanticDependencyError
 
 CVE_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
@@ -60,10 +63,11 @@ class EvidenceSource(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
-    answer_status: Literal["generated", "insufficient_evidence", "gemini_unconfigured", "generation_error"]
+    answer_status: Literal["generated", "insufficient_evidence", "gemini_unconfigured", "generation_error", "rate_limited"]
     retrieval_strategy: str
     sources: list[EvidenceSource]
     evidence: list[Vulnerability]
+    unsupported_cves: list[str] = []
 
 
 def _source(record):
@@ -76,10 +80,25 @@ def _source(record):
                           url=f"{CISA_CVE_URL}#{cve_id}")
 
 
-def _retrieve(question, records, settings, top_n):
+def _retrieve(question, records, index, settings, top_n):
+    if settings.retrieval_strategy != "baseline" and asks_about_ransomware(question) \
+            and not CVE_RE.search(question):
+        # Filter on CISA's flag: most flagged records never say "ransomware" in their text.
+        topic = topic_only(question)
+        ranked = _rank(topic, records, index, settings, len(records)) if topic else []
+        linked = [record for record in ranked if is_ransomware_linked(record)]
+        if linked:
+            return linked[:top_n]
+        if not topic or not index.has_terms(topic):
+            return newest_first(filter(is_ransomware_linked, records))[:top_n]
+        # The topic has no flagged records. Return its evidence, which shows the "Unknown" flag.
+        return ranked[:top_n]
+    return _rank(question, records, index, settings, top_n)
+
+
+def _rank(question, records, index, settings, top_n):
     if settings.retrieval_strategy == "baseline":
         return baseline_search(question, records, top_n)
-    index = BM25Retriever(records)
     if settings.retrieval_strategy == "bm25":
         return index.search(question, top_n)
     return HybridRetriever(records, bm25=index, semantic_model=settings.semantic_model,
@@ -97,28 +116,32 @@ def create_app(settings=None, fetcher=fetch_vulnerabilities):
                        allow_credentials=False, allow_methods=["GET", "POST"],
                        allow_headers=["Content-Type"])
 
+    store = CatalogStore(lambda: fetcher(settings), settings.catalog_ttl_seconds)
+    limiter = GenerationLimiter(settings.gemini_calls_per_minute)
+
     def catalog():
-        if not hasattr(app.state, "catalog"):
-            try:
-                app.state.catalog = fetcher(settings)
-            except CISADataError as exc:
-                raise HTTPException(status_code=503, detail=str(exc)) from exc
-        return app.state.catalog
+        try:
+            return store.get()
+        except CISADataError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/health", response_model=HealthResponse)
     async def health():
         return HealthResponse(status="ok", retrieval_strategy=settings.retrieval_strategy,
                               gemini_configured=bool(settings.gemini_api_key.strip()))
 
+    # These handlers make blocking network calls, so they are plain functions:
+    # FastAPI runs them in a thread pool and one slow request cannot freeze the rest.
     @app.get("/api/v1/cves", response_model=VulnerabilityListResponse)
-    async def list_cves(q: str | None = Query(default=None, max_length=500),
+    def list_cves(q: str | None = Query(default=None, max_length=500),
                   vendor: str | None = Query(default=None, max_length=200),
+                  ransomware: bool = Query(default=False),
                   limit: int = Query(default=25, ge=1, le=100),
                   offset: int = Query(default=0, ge=0)):
-        records = catalog()
+        records, index = catalog()
         if q and q.strip():
             try:
-                selected = _retrieve(q, records, settings, len(records))
+                selected = _retrieve(q, records, index, settings, len(records))
             except RetrievalInputError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except SemanticDependencyError as exc:
@@ -134,27 +157,30 @@ def create_app(settings=None, fetcher=fetch_vulnerabilities):
             items = [item for item in items
                      if str(item.get("vendorProject", "")).strip().casefold() == vendor_key]
             total = len(items)
+        if ransomware:
+            items = [item for item in items if is_ransomware_linked(item)]
+            total = len(items)
         return VulnerabilityListResponse(count=len(items[offset:offset + limit]), total=total,
                                          retrieval_strategy=settings.retrieval_strategy,
                                          items=items[offset:offset + limit])
 
     @app.get("/api/v1/cves/{cve_id}", response_model=Vulnerability)
-    async def get_cve(cve_id: str):
+    def get_cve(cve_id: str):
         if not CVE_PATTERN.fullmatch(cve_id):
             raise HTTPException(status_code=422, detail="cve_id must use the CVE-YYYY-NNNN format.")
-        match = next((item for item in catalog()
+        match = next((item for item in catalog()[0]
                       if item["cveID"].casefold() == cve_id.casefold()), None)
         if match is None:
             raise HTTPException(status_code=404, detail="CVE not found in the CISA KEV catalogue.")
         return match
 
     @app.post("/api/v1/chat", response_model=ChatResponse)
-    async def chat(request: ChatRequest):
+    def chat(request: ChatRequest):
         if not request.question.strip():
             raise HTTPException(status_code=422, detail="question cannot be blank.")
-        records = catalog()
+        records, index = catalog()
         try:
-            evidence = _retrieve(request.question, records, settings, request.top_k)
+            evidence = _retrieve(request.question, records, index, settings, request.top_k)
         except RetrievalInputError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except SemanticDependencyError as exc:
@@ -170,6 +196,11 @@ def create_app(settings=None, fetcher=fetch_vulnerabilities):
                                 answer_status="gemini_unconfigured",
                                 retrieval_strategy=settings.retrieval_strategy,
                                 sources=sources, evidence=evidence)
+        if not limiter.allow():
+            return ChatResponse(answer="The AI limit for this minute has been reached. Retrieved CISA evidence is provided below; no AI answer was generated.",
+                                answer_status="rate_limited",
+                                retrieval_strategy=settings.retrieval_strategy,
+                                sources=sources, evidence=evidence)
         try:
             answer = generate_answer(request.question, evidence, settings)
         except GeminiAPIError as exc:
@@ -179,7 +210,8 @@ def create_app(settings=None, fetcher=fetch_vulnerabilities):
                                 sources=sources, evidence=evidence)
         return ChatResponse(answer=answer, answer_status="generated",
                             retrieval_strategy=settings.retrieval_strategy,
-                            sources=sources, evidence=evidence)
+                            sources=sources, evidence=evidence,
+                            unsupported_cves=unsupported_cves(answer, evidence))
 
     return app
 
