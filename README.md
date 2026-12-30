@@ -22,7 +22,7 @@ Security analysts often need to move quickly from a vendor, product, behavior, o
 |---|---:|---|
 | Frozen CISA KEV records | 1,769 | Snapshot version `2026.11.06`; SHA-256 verified by the benchmark runner |
 | Backend automated tests | 97 passed | Run on every push by GitHub Actions |
-| Frontend selection tests | 3 passed | Node built-in test runner |
+| Frontend tests | 8 passed | Node built-in test runner |
 | Retrieval benchmark queries | 11 | 1 exact-CVE query and 10 natural-language queries |
 | Natural-language query judgments | 10 | 6 preliminary seeds and 4 catalog-reviewed expansions |
 | Semantic/hybrid relevance evaluation | Not performed | No performance or quality claim is made |
@@ -222,7 +222,7 @@ npm run typecheck
 npm run build
 ```
 
-The backend tests mock HTTP boundaries and do not require live CISA/Gemini access. The frontend selection tests use Node's built-in test runner.
+The backend tests mock HTTP boundaries and do not require live CISA/Gemini access. The frontend tests use Node's built-in test runner.
 
 ## 🔧 Search bugs found and fixed
 
